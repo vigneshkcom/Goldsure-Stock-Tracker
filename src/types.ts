@@ -20,6 +20,10 @@ export type MovementType =
   | "customer_post"
   | "faulty_collect"
   | "mark_faulty"
+  | "warehouse_transfer"
+  | "tested_good"
+  | "supplier_return"
+  | "supplier_replacement"
   | "adjustment";
 
 export type Product = {

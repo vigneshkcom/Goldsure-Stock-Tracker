@@ -31,7 +31,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { workbookSeed } from "./data/seed";
 import { businessDateValue, businessDottedDate, dateOnlyDate, dateOnlyValue, formatDateOnly } from "./dateTime";
 import { supabase, supabaseConfigured } from "./lib/supabase";
@@ -75,7 +75,7 @@ const LOCAL_STORAGE_KEY = "stock-tracker-data-v1";
 
 // Move Stock covers warehouse-level actions only. Issuing and installing stock
 // for electricians lives on the Electricians tab, so they are not offered here.
-const generalMovementTypes: MovementType[] = ["opening", "receive", "return", "mark_faulty", "adjustment"];
+const generalMovementTypes: MovementType[] = ["opening", "receive", "return", "warehouse_transfer", "mark_faulty", "tested_good", "supplier_return", "supplier_replacement", "adjustment"];
 
 const movementLabels: Record<MovementType, string> = {
   opening: "Opening",
@@ -86,6 +86,10 @@ const movementLabels: Record<MovementType, string> = {
   customer_post: "Post to customer",
   faulty_collect: "Faulty collected",
   mark_faulty: "Marked faulty",
+  warehouse_transfer: "Warehouse transfer",
+  tested_good: "Tested good",
+  supplier_return: "Sent to supplier",
+  supplier_replacement: "Replacement received",
   adjustment: "Adjustment",
 };
 
@@ -100,6 +104,10 @@ const movementActionLabels: Record<MovementType, string> = {
   customer_post: "Post to customer",
   faulty_collect: "Faulty collected",
   mark_faulty: "Mark stock faulty",
+  warehouse_transfer: "Transfer between warehouses",
+  tested_good: "Tested OK (faulty → good)",
+  supplier_return: "Send faulty back to supplier",
+  supplier_replacement: "Receive replacement from supplier",
   adjustment: "Adjust count",
 };
 
@@ -113,6 +121,10 @@ const movementDocketTitles: Record<MovementType, string> = {
   customer_post: "Stock Posted To Customer",
   faulty_collect: "Faulty Stock Collected",
   mark_faulty: "Stock Marked Faulty",
+  warehouse_transfer: "Warehouse Transfer",
+  tested_good: "Stock Tested And Marked Good",
+  supplier_return: "Faulty Stock Returned To Supplier",
+  supplier_replacement: "Replacement Stock Received From Supplier",
   adjustment: "Stock Adjustment",
 };
 
@@ -125,6 +137,10 @@ const movementDescriptions: Record<MovementType, string> = {
   customer_post: "Replacement stock posted to a customer (managed on the Warranty tab).",
   faulty_collect: "A faulty unit is collected and held by the electrician (Warranty tab).",
   mark_faulty: "A holder's good stock is now faulty. Moves it from good to faulty for the same holder.",
+  warehouse_transfer: "Move good or faulty stock from one warehouse to another.",
+  tested_good: "Faulty stock was tested and is fine. Moves it from faulty to good in the same warehouse, ready to send out.",
+  supplier_return: "Faulty units leave a warehouse and go back to the supplier (e.g. China) for a replacement. Add the RMA / tracking number.",
+  supplier_replacement: "The supplier's replacement units have arrived as good stock. This clears what the supplier still owes you.",
   adjustment: "Manually correct a count up or down (e.g. stocktake, loss, found stock).",
 };
 
@@ -137,6 +153,10 @@ const movementTone: Record<MovementType, string> = {
   customer_post: "info",
   faulty_collect: "warning",
   mark_faulty: "warning",
+  warehouse_transfer: "info",
+  tested_good: "positive",
+  supplier_return: "warning",
+  supplier_replacement: "positive",
   adjustment: "neutral",
 };
 
@@ -504,6 +524,10 @@ export default function App() {
   const [pickupQty, setPickupQty] = useState<Record<string, string>>({});
   const [pickupNotes, setPickupNotes] = useState("");
   const [pickupMode, setPickupMode] = useState<"Pickup" | "Delivery">("Pickup");
+  // Which warehouse a stock request comes out of ("" = Specific Freight, the
+  // default) and whether it is arranged by hand instead of emailed.
+  const [pickupWarehouseId, setPickupWarehouseId] = useState("");
+  const [pickupManual, setPickupManual] = useState(false);
   const [sendingSlip, setSendingSlip] = useState(false);
   // Electrician-to-electrician transfer.
   const [transferToId, setTransferToId] = useState("");
@@ -568,9 +592,30 @@ export default function App() {
     () =>
       activeHolders.filter((holder) => {
         if (holder.holder_type !== "technician") return true;
-        return activeProducts.some((product) => getBalance(goodBalanceMap, holder.id, product.id) !== 0);
+        return activeProducts.some(
+          (product) =>
+            getBalance(goodBalanceMap, holder.id, product.id) !== 0 ||
+            getBalance(faultyBalanceMap, holder.id, product.id) !== 0,
+        );
       }),
-    [activeHolders, activeProducts, goodBalanceMap],
+    [activeHolders, activeProducts, goodBalanceMap, faultyBalanceMap],
+  );
+
+  // Faulty units sent back to the supplier, less replacements received so far.
+  const supplierOwed = useMemo(
+    () =>
+      activeProducts
+        .map((product) => {
+          const sum = (type: MovementType) =>
+            data.movements
+              .filter((movement) => movement.movement_type === type && movement.product_id === product.id)
+              .reduce((total, movement) => total + movement.quantity, 0);
+          const sent = sum("supplier_return");
+          const received = sum("supplier_replacement");
+          return { product, sent, received, owed: sent - received };
+        })
+        .filter((row) => row.sent > 0),
+    [activeProducts, data.movements],
   );
 
   // Pending pickups sit on nobody's count, so they are tracked separately to
@@ -1168,6 +1213,33 @@ export default function App() {
     }
   }
 
+  // Delete several movements at once (used by the electrician history picker).
+  async function deleteMovements(ids: string[]) {
+    if (!ids.length) return;
+    if (!window.confirm(`Delete ${ids.length} movement${ids.length === 1 ? "" : "s"}? This can't be undone.`)) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      if (usingRemote && supabase) {
+        const { error: deleteError } = await supabase.from("stock_movements").delete().in("id", ids);
+        if (deleteError) throw deleteError;
+        setData((current) =>
+          normalizeData({ ...current, movements: current.movements.filter((movement) => !ids.includes(movement.id)) }),
+        );
+      } else {
+        updateLocal((current) => ({
+          ...current,
+          movements: current.movements.filter((movement) => !ids.includes(movement.id)),
+        }));
+      }
+      setMessage(`${ids.length} movement${ids.length === 1 ? "" : "s"} deleted.`);
+    } catch (deleteError) {
+      setError(deleteError instanceof Error ? deleteError.message : "Could not delete the movements.");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   async function purgeHolders(ids: string[]) {
     if (!ids.length) return;
     try {
@@ -1700,7 +1772,14 @@ export default function App() {
       .filter((line) => Number.isInteger(line.quantity) && line.quantity > 0);
     if (!lines.length) return null;
 
+    const chosenWarehouse = resolveRequestWarehouse();
+    const isFreightWarehouse = !chosenWarehouse || chosenWarehouse.id === defaultRequestWarehouse()?.id;
     const slipInput = {
+      // Other warehouses show their own name and details on the slip.
+      warehouse:
+        chosenWarehouse && !isFreightWarehouse
+          ? { name: chosenWarehouse.name, address: chosenWarehouse.address, phone: chosenWarehouse.phone }
+          : undefined,
       requestDate: formatSlipDate(today()),
       releaseDate: formatSlipDate(pickupReleaseDate),
       recipientName: electrician.name,
@@ -2172,12 +2251,53 @@ export default function App() {
 
   // After a pickup slip goes out, record the released stock as pending: it
   // leaves the warehouse immediately and waits for the pickup to be confirmed.
+  // The warehouse a request is taken from: the chosen one, else Specific Freight.
+  function defaultRequestWarehouse() {
+    return warehouses.find((holder) => holder.name.toLowerCase().includes("specific freight")) ?? warehouses[0];
+  }
+
+  function resolveRequestWarehouse() {
+    return warehouses.find((holder) => holder.id === pickupWarehouseId) ?? defaultRequestWarehouse();
+  }
+
+  // Emails only go to Specific Freight, so any other warehouse is arranged by hand.
+  function isManualRequest() {
+    const chosen = resolveRequestWarehouse();
+    return pickupManual || !chosen || chosen.id !== defaultRequestWarehouse()?.id;
+  }
+
+  // "Arranged manually": no email, but record the request exactly as if the slip
+  // had been sent, so the stock leaves the warehouse and shows as in transit.
+  async function recordManualRequest() {
+    setError(null);
+    setMessage(null);
+    const electrician = technicians.find((holder) => holder.id === selectedElectricianId);
+    const chosen = resolveRequestWarehouse();
+    const hasLines = activeProducts.some((product) => {
+      const quantity = Number(pickupQty[product.id]);
+      return Number.isInteger(quantity) && quantity > 0;
+    });
+    if (!electrician || !chosen || !hasLines) {
+      setError("Enter a quantity for at least one product first.");
+      return;
+    }
+    setSendingSlip(true);
+    try {
+      await createPendingPickup();
+      setPickupQty({});
+      setPickupNotes("");
+      setMessage(`Request recorded from ${chosen.name} (no email sent). It shows as in transit for ${electrician.name}.`);
+    } finally {
+      setSendingSlip(false);
+    }
+  }
+
   async function createPendingPickup() {
     const electrician = technicians.find((holder) => holder.id === selectedElectricianId);
     if (!electrician) return;
-    const freight =
-      warehouses.find((holder) => holder.name.toLowerCase().includes("specific freight")) ?? warehouses[0];
+    const freight = resolveRequestWarehouse();
     if (!freight) return;
+    const manual = isManualRequest();
 
     const createdAt = new Date().toISOString();
     const pending = activeProducts
@@ -2196,7 +2316,7 @@ export default function App() {
         warranty_job_id: null,
         job_number: null,
         customer_name: null,
-        reference: `${pickupMode} slip`,
+        reference: manual ? `${pickupMode} request (manual)` : `${pickupMode} slip`,
         tracking: null,
         notes: pickupNotes.trim() || null,
         created_at: createdAt,
@@ -2208,8 +2328,8 @@ export default function App() {
     } catch (pendingError) {
       setError(
         pendingError instanceof Error
-          ? `Email sent, but the pending pickup could not be recorded: ${pendingError.message}`
-          : "Email sent, but the pending pickup could not be recorded.",
+          ? `${manual ? "Request" : "Email sent, but the pending pickup"} could not be recorded: ${pendingError.message}`
+          : `${manual ? "Request" : "Email sent, but the pending pickup"} could not be recorded.`,
       );
     }
   }
@@ -2577,6 +2697,25 @@ export default function App() {
         fromId = fromHolderId || technicians[0]?.id || activeHolders[0]?.id || null;
       }
 
+      if (movementType === "warehouse_transfer") {
+        fromId = fromHolderId || warehouses[0]?.id || null;
+        toId = toHolderId || null;
+        if (!fromId || !toId || fromId === toId) {
+          setError("Choose two different warehouses to transfer between.");
+          return;
+        }
+      }
+
+      // Tested OK happens in place: the warehouse loses faulty stock and gains
+      // the same amount of good stock.
+      if (movementType === "tested_good" || movementType === "supplier_return") {
+        fromId = fromHolderId || warehouses[0]?.id || null;
+      }
+
+      if (movementType === "supplier_replacement") {
+        toId = toHolderId || warehouses[0]?.id || null;
+      }
+
       if (movementType === "install") {
         fromId = fromHolderId || technicians[0]?.id || null;
       }
@@ -2597,7 +2736,12 @@ export default function App() {
     }
 
     // Only a return can move faulty stock; everything else is good stock.
-    const condition: ProductCondition = movementType === "return" || isReconcile ? moveCondition : "good";
+    const condition: ProductCondition =
+      movementType === "return" || movementType === "warehouse_transfer" || isReconcile
+        ? moveCondition
+        : movementType === "tested_good" || movementType === "supplier_return"
+          ? "faulty"
+          : "good";
 
     if (fromId) {
       const balanceForCondition = condition === "faulty" ? faultyBalanceMap : goodBalanceMap;
@@ -2631,6 +2775,24 @@ export default function App() {
         await saveMovements([
           { ...base, id: crypto.randomUUID(), product_condition: "good", from_holder_id: fromId, to_holder_id: null },
           { ...base, id: crypto.randomUUID(), product_condition: "faulty", from_holder_id: null, to_holder_id: fromId },
+        ]);
+      } else if (movementType === "tested_good") {
+        const base = {
+          movement_date: movementDate,
+          movement_type: "tested_good" as MovementType,
+          product_id: productId,
+          quantity: parsedQuantity,
+          warranty_job_id: null,
+          job_number: null,
+          customer_name: null,
+          reference: reference.trim() || null,
+          tracking: null,
+          notes: notes.trim() || "Faulty stock tested OK and marked good.",
+          created_at: new Date().toISOString(),
+        };
+        await saveMovements([
+          { ...base, id: crypto.randomUUID(), product_condition: "faulty", from_holder_id: fromId, to_holder_id: null },
+          { ...base, id: crypto.randomUUID(), product_condition: "good", from_holder_id: null, to_holder_id: fromId },
         ]);
       } else {
         await saveMovement({
@@ -2988,6 +3150,8 @@ export default function App() {
               activeHolders={visibleDashboardHolders}
               activeProducts={activeProducts}
               balanceMap={goodBalanceMap}
+              faultyBalanceMap={faultyBalanceMap}
+              supplierOwed={supplierOwed}
               pendingBalanceMap={pendingBalanceMap}
               latestMovement={latestMovement}
               negativeBalances={negativeBalances}
@@ -3039,6 +3203,7 @@ export default function App() {
               searchTerm={searchTerm}
               submitting={submitting}
               deleteMovement={deleteMovement}
+              deleteMovements={deleteMovements}
               setMovementFilter={setMovementFilter}
               setSearchTerm={setSearchTerm}
               full
@@ -3109,6 +3274,7 @@ export default function App() {
                 searchTerm={searchTerm}
                 submitting={submitting}
                 deleteMovement={deleteMovement}
+                deleteMovements={deleteMovements}
                 setMovementFilter={setMovementFilter}
                 setSearchTerm={setSearchTerm}
                 onOpenFull={() => setLedgerFull(true)}
@@ -3145,6 +3311,11 @@ export default function App() {
               pickupQty={pickupQty}
               pickupNotes={pickupNotes}
               pickupMode={pickupMode}
+              pickupWarehouseId={pickupWarehouseId}
+              setPickupWarehouseId={setPickupWarehouseId}
+              pickupManual={pickupManual}
+              setPickupManual={setPickupManual}
+              onRecordManualRequest={recordManualRequest}
               sendingSlip={sendingSlip}
               setPickupReleaseDate={setPickupReleaseDate}
               setPickupQty={setPickupQty}
@@ -3191,6 +3362,7 @@ export default function App() {
               }}
               onToggleLossCharged={toggleLossCharged}
               onDeleteMovement={deleteMovement}
+              onDeleteMovements={deleteMovements}
               onDownloadPickupSlip={handleDownloadPickupSlip}
               onSendPickupSlip={openComposePickupSlip}
               pendingPickups={pendingPickups}
@@ -3868,6 +4040,8 @@ function DashboardView({
   activeHolders,
   activeProducts,
   balanceMap,
+  faultyBalanceMap,
+  supplierOwed,
   pendingBalanceMap,
   latestMovement,
   negativeBalances,
@@ -3886,6 +4060,8 @@ function DashboardView({
   activeHolders: Holder[];
   activeProducts: Product[];
   balanceMap: Map<string, number>;
+  faultyBalanceMap: Map<string, number>;
+  supplierOwed: { product: Product; sent: number; received: number; owed: number }[];
   pendingBalanceMap: Map<string, number>;
   latestMovement: Movement | undefined;
   negativeBalances: BalanceRow[];
@@ -3907,27 +4083,6 @@ function DashboardView({
   const totalUnchargedUnits = lossSummary.reduce((total, row) => total + row.unchargedUnits, 0);
   return (
     <section className="dashboard-stack">
-      <div className="metric-grid">
-        <div className="metric-card">
-          <Boxes size={22} />
-          <span className="metric-label">
-            Good Stock
-            <small>All locations</small>
-          </span>
-          <strong>{totalStock.toLocaleString()}</strong>
-        </div>
-        {specificFreightTotals.map((item) => (
-          <div className="metric-card" key={item.sku}>
-            <Factory size={22} />
-            <span className="metric-label">
-              {item.sku}
-              <small>Specific Freight</small>
-            </span>
-            <strong>{item.quantity.toLocaleString()}</strong>
-          </div>
-        ))}
-      </div>
-
       {pendingPickups.length ? (
         <section className="panel pending-panel">
           <div className="panel-header">
@@ -3958,7 +4113,7 @@ function DashboardView({
                   <span className="pending-meta">
                     {batch.fromName ? `${batch.fromName} → ${batch.holderName}` : batch.holderName} ·{" "}
                     {formatDate(batch.date)}
-                    {batch.reference ? ` · ${batch.reference}` : ""}
+                    {batch.reference ? <> · <LinkifiedCompact value={batch.reference} /></> : null}
                   </span>
                 </div>
                 <div className="pending-actions">
@@ -4056,6 +4211,44 @@ function DashboardView({
         </div>
       </section>
 
+      {supplierOwed.some((row) => row.owed !== 0) ? (
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2>Awaiting Replacement From Supplier</h2>
+              <p>Faulty units sent back, less replacements received. Record arrivals with Move Stock → Receive replacement.</p>
+            </div>
+          </div>
+          <div className="responsive-table">
+            <table className="dashboard-data-table">
+              <thead>
+                <tr>
+                  <th>Product</th>
+                  <th>Sent back</th>
+                  <th>Replaced</th>
+                  <th>Still owed</th>
+                </tr>
+              </thead>
+              <tbody>
+                {supplierOwed
+                  .filter((row) => row.owed !== 0)
+                  .map((row) => (
+                    <tr key={row.product.id}>
+                      <td>
+                        <strong>{row.product.name}</strong>
+                        <span>{row.product.sku}</span>
+                      </td>
+                      <td className="numeric-cell">{row.sent.toLocaleString()}</td>
+                      <td className="numeric-cell">{row.received.toLocaleString()}</td>
+                      <td className="numeric-cell faulty-cell has-faulty">{row.owed.toLocaleString()}</td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      ) : null}
+
       <section className="panel">
         <div className="panel-header">
           <div>
@@ -4094,6 +4287,10 @@ function DashboardView({
                   (total, product) => total + getBalance(balanceMap, holder.id, product.id),
                   0,
                 );
+                const rowFaulty = activeProducts.reduce(
+                  (total, product) => total + getBalance(faultyBalanceMap, holder.id, product.id),
+                  0,
+                );
                 const rowTransit = activeProducts.reduce(
                   (total, product) => total + getBalance(pendingBalanceMap, holder.id, product.id),
                   0,
@@ -4108,9 +4305,11 @@ function DashboardView({
                     {activeProducts.map((product) => {
                       const value = getBalance(balanceMap, holder.id, product.id);
                       const transit = getBalance(pendingBalanceMap, holder.id, product.id);
+                      const faulty = getBalance(faultyBalanceMap, holder.id, product.id);
                       return (
                         <td className={value < 0 ? "numeric-cell negative-cell" : "numeric-cell"} key={product.id}>
                           {value.toLocaleString()}
+                          {faulty > 0 ? <b className="cell-faulty" title={`${faulty.toLocaleString()} faulty`}>{" "}({faulty.toLocaleString()}F)</b> : null}
                           {transit > 0 ? <em className="cell-transit">+{transit.toLocaleString()}</em> : null}
                         </td>
                       );
@@ -4120,7 +4319,10 @@ function DashboardView({
                         {rowTransit.toLocaleString()}
                       </td>
                     ) : null}
-                    <td className="numeric-cell total-cell">{rowTotal.toLocaleString()}</td>
+                    <td className="numeric-cell total-cell">
+                      {rowTotal.toLocaleString()}
+                      {rowFaulty > 0 ? <b className="cell-faulty" title={`${rowFaulty.toLocaleString()} faulty`}>{" "}({rowFaulty.toLocaleString()}F)</b> : null}
+                    </td>
                   </tr>
                 );
               })}
@@ -4335,19 +4537,39 @@ function MovementForm({
     movementType === "return" ||
     movementType === "install" ||
     movementType === "mark_faulty" ||
+    movementType === "warehouse_transfer" ||
+    movementType === "tested_good" ||
+    movementType === "supplier_return" ||
     movementType === "adjustment";
   const showTo =
     movementType === "opening" ||
     movementType === "receive" ||
     movementType === "issue" ||
+    movementType === "warehouse_transfer" ||
+    movementType === "supplier_replacement" ||
     movementType === "return";
   const fromOptions =
-    movementType === "issue" ? warehouses : movementType === "return" || movementType === "install" ? technicians : activeHolders;
+    movementType === "issue" ||
+    movementType === "warehouse_transfer" ||
+    movementType === "tested_good" ||
+    movementType === "supplier_return"
+      ? warehouses
+      : movementType === "return" || movementType === "install" ? technicians : activeHolders;
   const toOptions =
-    movementType === "issue" ? technicians : movementType === "return" || movementType === "receive" ? warehouses : activeHolders;
+    movementType === "issue"
+      ? technicians
+      : movementType === "return" ||
+      movementType === "receive" ||
+      movementType === "warehouse_transfer" ||
+      movementType === "supplier_replacement"
+        ? warehouses
+        : activeHolders;
   // Returns can move faulty stock; use the faulty balances so the picker,
   // the available hint and the over-return guard all reflect faulty counts.
-  const isFaultyReturn = movementType === "return" && moveCondition === "faulty";
+  const isFaultyReturn =
+    ((movementType === "return" || movementType === "warehouse_transfer") && moveCondition === "faulty") ||
+    movementType === "tested_good" ||
+    movementType === "supplier_return";
   const activeBalanceMap = isFaultyReturn ? faultyBalanceMap : balanceMap;
   const available = showFrom ? getBalance(activeBalanceMap, fromHolderId, productId) : null;
   // Reconcile ("physical stocktake count") derivations.
@@ -4448,7 +4670,7 @@ function MovementForm({
           </div>
         ) : null}
 
-        {movementType === "return" ? (
+        {movementType === "return" || movementType === "warehouse_transfer" ? (
           <label className="full-width">
             Stock condition
             <div className="segmented-control" role="group" aria-label="Stock condition">
@@ -4485,6 +4707,10 @@ function MovementForm({
           <label className="full-width">
             {movementType === "mark_faulty"
               ? "Holder (whose good stock is faulty)"
+              : movementType === "tested_good"
+                ? "Warehouse (holding the tested stock)"
+                : movementType === "supplier_return"
+                  ? "Warehouse (faulty stock leaves here)"
               : movementType === "adjustment"
                 ? "Holder (to adjust)"
                 : "From (stock leaves here)"}
@@ -4597,6 +4823,20 @@ function MovementForm({
                 {" "}
                 <span className="preview-flow">
                   {fromLabel || "holder"}: good <ArrowRight size={14} /> faulty
+                </span>
+              </>
+            ) : movementType === "supplier_return" ? (
+              <>
+                {" "}
+                <span className="preview-flow">
+                  {fromLabel || "warehouse"} <ArrowRight size={14} /> supplier (faulty)
+                </span>
+              </>
+            ) : movementType === "tested_good" ? (
+              <>
+                {" "}
+                <span className="preview-flow">
+                  {fromLabel || "warehouse"}: faulty <ArrowRight size={14} /> good
                 </span>
               </>
             ) : fromLabel ? (
@@ -5313,7 +5553,7 @@ function WarrantyView({
                   {editingNotesId === selectedJob.id ? (
                     <textarea rows={5} value={draftNotes} onChange={(event) => setDraftNotes(event.target.value)} autoFocus />
                   ) : (
-                    <p className={selectedJob.notes ? "wj-notes-body" : "wj-notes-body muted"}>{selectedJob.notes || "No notes yet."}</p>
+                    <p className={selectedJob.notes ? "wj-notes-body" : "wj-notes-body muted"}>{selectedJob.notes ? <LinkifiedText value={selectedJob.notes} /> : "No notes yet."}</p>
                   )}
                 </div>
               ) : null}
@@ -5391,10 +5631,10 @@ function TrackingLink({ tracking }: { tracking: string | null | undefined }) {
   if (!tracking) return null;
   const value = tracking.trim();
   const looksUrl = /^(https?:\/\/|www\.)/i.test(value) || /^[^\s]+\.[a-z]{2,}(\/|$)/i.test(value);
-  if (!looksUrl) return <span className="tracking-chip">Tracking: {value}</span>;
+  if (!looksUrl) return <span className="tracking-text">Tracking: {value}</span>;
   const href = /^https?:\/\//i.test(value) ? value : `https://${value}`;
   return (
-    <a className="tracking-chip" href={href} target="_blank" rel="noopener noreferrer">
+    <a className="link-button" href={href} target="_blank" rel="noopener noreferrer">
       Tracking
     </a>
   );
@@ -5406,8 +5646,8 @@ function LinkifiedText({ value }: { value: string }) {
     <>
       {parts.map((part, index) =>
         /^https?:\/\//i.test(part) ? (
-          <a className="reference-link" href={part} target="_blank" rel="noopener noreferrer" key={`${part}-${index}`}>
-            {part}
+          <a className="link-button" href={part} target="_blank" rel="noopener noreferrer" key={`${part}-${index}`}>
+            Tracking
           </a>
         ) : (
           part
@@ -5419,13 +5659,13 @@ function LinkifiedText({ value }: { value: string }) {
 
 // Like LinkifiedText, but long URLs are collapsed to a short "Link" chip that
 // opens the address in a new tab, so a big workdrive URL does not fill the row.
-function LinkifiedCompact({ value, label = "Link" }: { value: string; label?: string }) {
+function LinkifiedCompact({ value, label = "Tracking" }: { value: string; label?: string }) {
   const parts = value.split(/(https?:\/\/[^\s]+)/gi);
   return (
     <>
       {parts.map((part, index) =>
         /^https?:\/\//i.test(part) ? (
-          <a className="reference-link ref-chip" href={part} target="_blank" rel="noopener noreferrer" key={`${part}-${index}`}>
+          <a className="link-button" href={part} target="_blank" rel="noopener noreferrer" key={`${part}-${index}`}>
             {label}
           </a>
         ) : (
@@ -5443,6 +5683,7 @@ function LedgerView({
   searchTerm,
   submitting,
   deleteMovement,
+  deleteMovements,
   setMovementFilter,
   setSearchTerm,
   full = false,
@@ -5458,6 +5699,7 @@ function LedgerView({
   searchTerm: string;
   submitting: boolean;
   deleteMovement: (movementId: string) => void;
+  deleteMovements: (movementIds: string[]) => void;
   setMovementFilter: (value: MovementType | "all") => void;
   setSearchTerm: (value: string) => void;
   full?: boolean;
@@ -5482,6 +5724,13 @@ function LedgerView({
   const hiddenCount = full ? 0 : filteredMovements.length - visible.length;
   const holderLabel = holders.find((holder) => holder.id === holderId)?.name ?? "";
 
+  // Delete mode: tick rows, then delete the selection in one go.
+  const [selecting, setSelecting] = useState(false);
+  // Selected movement ids, so one entry inside a combined row can be picked on its own.
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
+  const [expandedRows, setExpandedRows] = useState<Set<string>>(new Set());
+  const ledgerProducts = sortProducts(data.products.filter((product) => product.active));
+
   // Group the visible movements into one card per date. Installs are dated to
   // the week-ending Sunday, so they get their own card headed "Week ending …"
   // even when a normal movement shares that calendar date.
@@ -5497,6 +5746,68 @@ function LedgerView({
     (a, b) => b.date.localeCompare(a.date) || (a.install === b.install ? 0 : a.install ? -1 : 1),
   );
 
+  // Inside a day, movements of the same type, route and reference share one row
+  // with a column per product.
+  type LedgerRow = { key: string; sample: Movement; ids: string[]; items: Movement[]; byProduct: Map<string, number> };
+  const rowsFor = (group: { date: string; install: boolean; items: Movement[] }) => {
+    const rows = new Map<string, LedgerRow>();
+    group.items.forEach((movement) => {
+      const key = [
+        group.date,
+        movement.movement_type,
+        getMovementCondition(movement),
+        movement.from_holder_id ?? "",
+        movement.to_holder_id ?? "",
+        movement.job_number ?? "",
+        movement.customer_name ?? "",
+        movement.reference ?? "",
+        movement.tracking ?? "",
+        movement.movement_status ?? "",
+      ].join("|");
+      const row = rows.get(key) ?? { key, sample: movement, ids: [], items: [], byProduct: new Map<string, number>() };
+      row.ids.push(movement.id);
+      row.items.push(movement);
+      row.byProduct.set(movement.product_id, (row.byProduct.get(movement.product_id) ?? 0) + movement.quantity);
+      rows.set(key, row);
+    });
+    return Array.from(rows.values());
+  };
+  // Club the day groups into week-ending-Sunday boxes, newest first.
+  const ledgerWeeks = (() => {
+    const map = new Map<string, { key: string; groups: typeof movementGroups; ids: string[] }>();
+    movementGroups.forEach((group) => {
+      const key = weekEndingSunday(group.date);
+      const week = map.get(key) ?? { key, groups: [], ids: [] };
+      week.groups.push(group);
+      week.ids.push(...group.items.map((item) => item.id));
+      map.set(key, week);
+    });
+    return Array.from(map.values()).sort((a, b) => b.key.localeCompare(a.key));
+  })();
+  const allRows = movementGroups.flatMap((group) => rowsFor(group));
+  const allIds = allRows.flatMap((row) => row.ids);
+  const selectedIds = allIds.filter((id) => selectedKeys.has(id));
+  const allSelected = allIds.length > 0 && allIds.every((id) => selectedKeys.has(id));
+  const stopSelecting = () => {
+    setSelecting(false);
+    setSelectedKeys(new Set());
+  };
+  // Tick or untick a whole row (every entry in it) or a single entry.
+  const toggleIds = (ids: string[]) =>
+    setSelectedKeys((current) => {
+      const next = new Set(current);
+      const everySelected = ids.every((id) => next.has(id));
+      ids.forEach((id) => (everySelected ? next.delete(id) : next.add(id)));
+      return next;
+    });
+  const toggleExpandedRow = (key: string) =>
+    setExpandedRows((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+
   return (
     <section className={`panel ledger-panel${full ? " ledger-full" : ""}`}>
       <div className="panel-header ledger-header">
@@ -5507,6 +5818,42 @@ function LedgerView({
               Back
             </button>
           ) : null}
+          {selecting ? (
+            <div className="mh-tools">
+              <button
+                className="secondary-button sm"
+                type="button"
+                onClick={() => setSelectedKeys(allSelected ? new Set() : new Set(allIds))}
+              >
+                {allSelected ? "Clear all" : "Select all"}
+              </button>
+              <button className="secondary-button sm" type="button" onClick={stopSelecting}>
+                Cancel
+              </button>
+              <button
+                className="danger-button sm"
+                type="button"
+                disabled={!selectedIds.length || submitting}
+                onClick={async () => {
+                  await deleteMovements(selectedIds);
+                  stopSelecting();
+                }}
+              >
+                <Trash2 size={15} />
+                Delete selected ({selectedIds.length})
+              </button>
+            </div>
+          ) : (
+            <button
+              className="secondary-button sm"
+              type="button"
+              disabled={!allRows.length}
+              onClick={() => setSelecting(true)}
+            >
+              <Trash2 size={15} />
+              Delete
+            </button>
+          )}
           <div>
             <h2>Movement Ledger{full && holderLabel ? ` — ${holderLabel}` : ""}</h2>
             <p>
@@ -5551,65 +5898,195 @@ function LedgerView({
       </div>
 
       <div className="ledger-list">
-        {movementGroups.map((group) => {
+        <div className="mh-weeks">
+        {ledgerWeeks.map((week) => {
+          const weekPicked = week.ids.filter((id) => selectedKeys.has(id)).length;
+          const weekFully = weekPicked === week.ids.length;
           return (
-          <div className="ledger-group" key={`${group.date}|${group.install ? "week" : "day"}`}>
-            <div className="ledger-group-head">
-              <span className="ledger-group-date">
-                {group.install ? `Week ending ${formatDate(group.date)}` : formatDate(group.date)}
-              </span>
-              <span className="ledger-group-count">
-                {group.items.length} movement{group.items.length === 1 ? "" : "s"}
+          <div className="mh-week" key={week.key}>
+            <div className="mh-week-head">
+              {selecting ? (
+                <input
+                  type="checkbox"
+                  checked={weekFully}
+                  ref={(element) => {
+                    if (element) element.indeterminate = weekPicked > 0 && !weekFully;
+                  }}
+                  onChange={() => toggleIds(week.ids)}
+                  aria-label="Select the whole week"
+                />
+              ) : null}
+              <strong>{formatWeekEnding(week.key)}</strong>
+              <span>
+                {week.ids.length} movement{week.ids.length === 1 ? "" : "s"}
               </span>
             </div>
-            <div className="ledger-group-items">
-              {group.items.map((movement) => {
-                const reference = [movement.job_number, movement.customer_name, movement.reference]
-                  .filter(Boolean)
-                  .join(" / ");
+            {(() => {
+              // One section per day; inside it one compact line per movement row.
+              const days: { date: string; rows: LedgerRow[] }[] = [];
+              week.groups.forEach((group) => {
+                const rows = rowsFor(group);
+                const last = days[days.length - 1];
+                if (last && last.date === group.date) last.rows.push(...rows);
+                else days.push({ date: group.date, rows });
+              });
+              const spanCols = ledgerProducts.length + 1;
+              const checkCell = (ids: string[], label: string) => {
+                const picked = ids.filter((id) => selectedKeys.has(id)).length;
+                const fully = picked === ids.length;
                 return (
-                  <div className="ledger-item" key={movement.id}>
-                    <span className={`type-chip ${movementTone[movement.movement_type]}`}>
-                      {movementLabels[movement.movement_type]}
-                    </span>
-                    <span className="ledger-main">
-                      <strong>
-                        {movement.quantity.toLocaleString()} × {productName(movement.product_id)}
-                        {isPendingMovement(movement) ? (
-                          <em className="pending-tag">
-                            In transit · {modeWords[fulfilmentModeOf(movement.reference)].waiting}
-                          </em>
-                        ) : null}
-                      </strong>
-                      <span className="ledger-route">
-                        {routeText(movement)}
-                        {reference ? (
-                          <>
-                            {" · "}
-                            <LinkifiedCompact value={reference} />
-                          </>
-                        ) : null}
-                        {movement.tracking ? " · " : ""}
-                        <TrackingLink tracking={movement.tracking} />
-                      </span>
-                    </span>
-                    <button
-                      className="icon-button danger"
-                      type="button"
-                      title="Delete movement"
-                      aria-label="Delete movement"
-                      disabled={submitting}
-                      onClick={() => deleteMovement(movement.id)}
-                    >
-                      <Trash2 size={16} />
-                    </button>
-                  </div>
+                  <td className="lg-check">
+                    <input
+                      type="checkbox"
+                      checked={fully}
+                      ref={(element) => {
+                        if (element) element.indeterminate = picked > 0 && !fully;
+                      }}
+                      onChange={() => toggleIds(ids)}
+                      onClick={(event) => event.stopPropagation()}
+                      aria-label={label}
+                    />
+                  </td>
                 );
-              })}
-            </div>
+              };
+              return (
+                <div className="lg-scroll">
+                  <table className="lg-table">
+                    <colgroup>
+                      {selecting ? <col className="lg-col-check" /> : null}
+                      <col />
+                      {ledgerProducts.map((product) => (
+                        <col className="lg-col-num" key={product.id} />
+                      ))}
+                    </colgroup>
+                    <thead>
+                      <tr>
+                        {selecting ? <th className="lg-check" /> : null}
+                        <th>Movement</th>
+                        {ledgerProducts.map((product) => (
+                          <th className="lg-num" key={product.id} title={product.name}>
+                            {product.sku ?? product.name}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    {days.map((day) => {
+                      const dayIds = day.rows.flatMap((row) => row.ids);
+                      return (
+                        <tbody key={day.date}>
+                          <tr className="lg-day">
+                            {selecting ? checkCell(dayIds, "Select the whole day") : null}
+                            <td colSpan={spanCols}>
+                              {formatDateOnly(day.date, true)}
+                              <span>
+                                {dayIds.length} movement{dayIds.length === 1 ? "" : "s"}
+                              </span>
+                            </td>
+                          </tr>
+                          {day.rows.map((row) => {
+                            const movement = row.sample;
+                            const reference = [movement.job_number, movement.customer_name, movement.reference]
+                              .filter(Boolean)
+                              .join(" / ");
+                            const picked = row.ids.some((id) => selectedKeys.has(id));
+                            const multi = row.ids.length > 1;
+                            const expanded = expandedRows.has(row.key);
+                            return (
+                              <Fragment key={row.key}>
+                                <tr
+                                  className={`lg-row${picked ? " is-picked" : ""}${selecting ? " is-selectable" : ""}`}
+                                  onClick={selecting ? () => toggleIds(row.ids) : undefined}
+                                >
+                                  {selecting ? checkCell(row.ids, "Select all entries in this row") : null}
+                                  <td className="lg-mv">
+                                    <div className="lg-line">
+                                      <span className={`lg-chip ${movementTone[movement.movement_type]}`}>
+                                        {movementLabels[movement.movement_type]}
+                                      </span>
+                                      <span className="lg-who">{routeText(movement)}</span>
+                                      {getMovementCondition(movement) === "faulty" ? (
+                                        <span className="lg-tag faulty">Faulty</span>
+                                      ) : null}
+                                      {isPendingMovement(movement) ? (
+                                        <span className="lg-tag transit">
+                                          In transit · {modeWords[fulfilmentModeOf(movement.reference)].waiting}
+                                        </span>
+                                      ) : null}
+                                      {multi ? (
+                                        <button
+                                          type="button"
+                                          className={`lg-toggle${expanded ? " is-open" : ""}`}
+                                          aria-expanded={expanded}
+                                          onClick={(event) => {
+                                            event.stopPropagation();
+                                            toggleExpandedRow(row.key);
+                                          }}
+                                        >
+                                          {row.ids.length} entries
+                                          <span aria-hidden="true">▾</span>
+                                        </button>
+                                      ) : null}
+                                    </div>
+                                    {reference || movement.tracking ? (
+                                      <div className="lg-meta">
+                                        {reference ? <LinkifiedCompact value={reference} /> : null}
+                                        {reference && movement.tracking ? <span className="lg-dot">·</span> : null}
+                                        <TrackingLink tracking={movement.tracking} />
+                                      </div>
+                                    ) : null}
+                                  </td>
+                                  {ledgerProducts.map((product) => {
+                                    const value = row.byProduct.get(product.id);
+                                    return (
+                                      <td className={`lg-num${value === undefined ? " is-empty" : ""}`} key={product.id}>
+                                        {value === undefined ? "—" : value.toLocaleString()}
+                                      </td>
+                                    );
+                                  })}
+                                </tr>
+                                {multi && expanded
+                                  ? [...row.items]
+                                      .sort(
+                                        (x, y) =>
+                                          ledgerProducts.findIndex((product) => product.id === x.product_id) -
+                                          ledgerProducts.findIndex((product) => product.id === y.product_id),
+                                      )
+                                      .map((entry) => {
+                                      const entryPicked = selectedKeys.has(entry.id);
+                                      return (
+                                        <tr
+                                          key={entry.id}
+                                          className={`lg-child${entryPicked ? " is-picked" : ""}${selecting ? " is-selectable" : ""}`}
+                                          onClick={selecting ? () => toggleIds([entry.id]) : undefined}
+                                        >
+                                          {selecting ? checkCell([entry.id], "Select this entry") : null}
+                                          <td className="lg-mv">{productName(entry.product_id)}</td>
+                                          {ledgerProducts.map((product) => (
+                                            <td
+                                              className={`lg-num${product.id === entry.product_id ? "" : " is-empty"}`}
+                                              key={product.id}
+                                            >
+                                              {product.id === entry.product_id ? entry.quantity.toLocaleString() : "—"}
+                                            </td>
+                                          ))}
+                                        </tr>
+                                      );
+                                    })
+                                  : null}
+                              </Fragment>
+                            );
+                          })}
+                        </tbody>
+                      );
+                    })}
+                  </table>
+                </div>
+              );
+            })()}
           </div>
           );
         })}
+        </div>
 
         {visible.length === 0 ? <p className="ledger-empty muted">No movements to show.</p> : null}
         {hiddenCount > 0 ? (
@@ -5657,6 +6134,11 @@ function ElectriciansView({
   pickupQty,
   pickupNotes,
   pickupMode,
+  pickupWarehouseId,
+  setPickupWarehouseId,
+  pickupManual,
+  setPickupManual,
+  onRecordManualRequest,
   sendingSlip,
   setPickupReleaseDate,
   setPickupQty,
@@ -5690,6 +6172,7 @@ function ElectriciansView({
   onDownloadTransferDocket,
   onToggleLossCharged,
   onDeleteMovement,
+  onDeleteMovements,
   onDownloadPickupSlip,
   onSendPickupSlip,
   pendingPickups,
@@ -5726,6 +6209,11 @@ function ElectriciansView({
   pickupQty: Record<string, string>;
   pickupNotes: string;
   pickupMode: "Pickup" | "Delivery";
+  pickupWarehouseId: string;
+  setPickupWarehouseId: (value: string) => void;
+  pickupManual: boolean;
+  setPickupManual: (value: boolean) => void;
+  onRecordManualRequest: () => void;
   sendingSlip: boolean;
   setPickupReleaseDate: (value: string) => void;
   setPickupQty: (value: Record<string, string>) => void;
@@ -5759,6 +6247,7 @@ function ElectriciansView({
   onDownloadTransferDocket: () => void;
   onToggleLossCharged: (movement: Movement) => void;
   onDeleteMovement: (movementId: string) => void;
+  onDeleteMovements: (movementIds: string[]) => void;
   onDownloadPickupSlip: () => void;
   onSendPickupSlip: () => void;
   pendingPickups: PendingPickupBatch[];
@@ -5779,6 +6268,11 @@ function ElectriciansView({
   const [swapToId, setSwapToId] = useState("");
   const [swapQty, setSwapQty] = useState("1");
   const [rosterTerm, setRosterTerm] = useState("");
+  // History tab: pick rows with checkboxes, then delete the selection.
+  const [historySelecting, setHistorySelecting] = useState(false);
+  // Selected movement ids (so a single entry inside a clubbed row can be picked).
+  const [historySelected, setHistorySelected] = useState<Set<string>>(new Set());
+  const [historyExpanded, setHistoryExpanded] = useState<Set<string>>(new Set());
   const electrician = technicians.find((holder) => holder.id === selectedElectricianId) ?? null;
   const initialsOf = (name: string) =>
     name
@@ -5933,10 +6427,14 @@ function ElectriciansView({
                     (total, product) => total + getBalance(goodBalanceMap, holder.id, product.id),
                     0,
                   ),
+                  faulty: activeProducts.reduce(
+                    (total, product) => total + getBalance(faultyBalanceMap, holder.id, product.id),
+                    0,
+                  ),
                 }));
               const withHand = rows.filter((row) => row.onHand > 0);
               const withoutHand = rows.filter((row) => row.onHand <= 0);
-              const renderRow = ({ holder, onHand }: { holder: Holder; onHand: number }) => {
+              const renderRow = ({ holder, onHand, faulty }: { holder: Holder; onHand: number; faulty: number }) => {
                 const last = lastActivityFor(holder.id);
                 return (
                   <button
@@ -5953,7 +6451,10 @@ function ElectriciansView({
                       </span>
                       <span className="el-sub">{last ? `Updated ${formatDate(last)}` : "No movements yet"}</span>
                     </span>
-                    <span className="el-chip">{onHand.toLocaleString()}</span>
+                    <span className="el-chip">
+                      {onHand.toLocaleString()}
+                      {faulty > 0 ? <b className="el-faulty">({faulty.toLocaleString()}F)</b> : null}
+                    </span>
                   </button>
                 );
               };
@@ -6019,14 +6520,21 @@ function ElectriciansView({
                 <div className="el-statstrip">
                   <div className="el-stat hero">
                     <span>On hand (good)</span>
-                    <strong>{totalOnHand.toLocaleString()}</strong>
+                    <strong>
+                      {totalOnHand.toLocaleString()}
+                      {totalFaulty > 0 ? <b className="el-faulty">({totalFaulty.toLocaleString()}F)</b> : null}
+                    </strong>
                   </div>
                   {activeProducts.map((product) => {
                     const inTransit = pendingByProduct.get(product.id) ?? 0;
+                    const productFaulty = getBalance(faultyBalanceMap, electrician.id, product.id);
                     return (
                       <div className="el-stat" key={product.id}>
                         <span>{product.sku ?? product.name}</span>
-                        <strong>{getBalance(goodBalanceMap, electrician.id, product.id).toLocaleString()}</strong>
+                        <strong>
+                          {getBalance(goodBalanceMap, electrician.id, product.id).toLocaleString()}
+                          {productFaulty > 0 ? <b className="el-faulty">({productFaulty.toLocaleString()}F)</b> : null}
+                        </strong>
                         {inTransit > 0 ? (
                           <em className="el-stat-transit">+{inTransit.toLocaleString()} in transit</em>
                         ) : null}
@@ -6571,14 +7079,53 @@ function ElectriciansView({
 
                   {tab === "request" ? (
                     <>
+                      {(() => {
+                        const freightWarehouse =
+                          warehouses.find((holder) => holder.name.toLowerCase().includes("specific freight")) ?? warehouses[0];
+                        const chosenWarehouse = warehouses.find((holder) => holder.id === pickupWarehouseId) ?? freightWarehouse;
+                        const isFreight = !chosenWarehouse || chosenWarehouse.id === freightWarehouse?.id;
+                        const manual = pickupManual || !isFreight;
+                        return (
+                          <>
                       <p className="el-intro">
-                        {pickupMode === "Delivery"
-                          ? "Asks Specific Freight (Damien Doyle) to pack the stock and send dimensions so you can post it out"
-                          : "Emails a Stock Release Request to Specific Freight (Damien Doyle) to arrange pickup"}
-                        , CC {pickupConfig.freight.cc.join(", ")}
-                        {electrician.email ? ` and ${electrician.name}` : " — add this electrician's email in Setup to CC them"}.
+                        {manual
+                          ? `Records a request from ${chosenWarehouse?.name ?? "the warehouse"} without sending any email. The stock leaves that warehouse now and shows as in transit until ${electrician.name} has it.`
+                          : pickupMode === "Delivery"
+                            ? "Asks Specific Freight (Damien Doyle) to pack the stock and send dimensions so you can post it out"
+                            : "Emails a Stock Release Request to Specific Freight (Damien Doyle) to arrange pickup"}
+                        {manual
+                          ? ""
+                          : `, CC ${pickupConfig.freight.cc.join(", ")}${
+                              electrician.email ? ` and ${electrician.name}` : " — add this electrician's email in Setup to CC them"
+                            }.`}
                       </p>
                       <div className="stack-form">
+                        <label>
+                          Request from
+                          <select
+                            value={chosenWarehouse?.id ?? ""}
+                            onChange={(event) => setPickupWarehouseId(event.target.value)}
+                          >
+                            {warehouses.map((holder) => (
+                              <option value={holder.id} key={holder.id}>
+                                {holder.name}
+                                {holder.id === freightWarehouse?.id ? " (default)" : ""}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <label className="check-row">
+                          <input
+                            type="checkbox"
+                            checked={manual}
+                            disabled={!isFreight}
+                            onChange={(event) => setPickupManual(event.target.checked)}
+                          />
+                          <span>
+                            Arranged manually — don't send an email
+                            {!isFreight ? " (emails only go to Specific Freight)" : ""}
+                          </span>
+                        </label>
                         <div className="seg-field">
                           <span className="seg-label">Fulfilment</span>
                           <div className="segmented" role="group" aria-label="Fulfilment method">
@@ -6647,12 +7194,26 @@ function ElectriciansView({
                             <Download size={18} />
                             Download PDF
                           </button>
-                          <button className="primary-button" type="button" onClick={onSendPickupSlip} disabled={sendingSlip}>
+                          <button
+                            className="primary-button"
+                            type="button"
+                            onClick={manual ? onRecordManualRequest : onSendPickupSlip}
+                            disabled={sendingSlip}
+                          >
                             <Truck size={18} />
-                            {sendingSlip ? "Sending…" : "Email to Specific Freight"}
+                            {sendingSlip
+                              ? manual
+                                ? "Recording…"
+                                : "Sending…"
+                              : manual
+                                ? `Record request from ${chosenWarehouse?.name ?? "warehouse"}`
+                                : "Email to Specific Freight"}
                           </button>
                         </div>
                       </div>
+                          </>
+                        );
+                      })()}
                     </>
                   ) : null}
 
@@ -6757,7 +7318,7 @@ function ElectriciansView({
                                           : "Not charged"}
                                       </button>
                                     </td>
-                                    <td>{movement.notes}</td>
+                                    <td>{movement.notes ? <LinkifiedText value={movement.notes} /> : null}</td>
                                     <td className="row-action">
                                       <button
                                         className="icon-button danger"
@@ -6781,58 +7342,327 @@ function ElectriciansView({
                   ) : null}
 
                   {tab === "history" ? (
-                    <>
-                      <p className="el-intro">{history.length.toLocaleString()} movements for {electrician.name}.</p>
-                      <div className="responsive-table">
-                        <table>
-                          <thead>
-                            <tr>
-                              <th>Date</th>
-                              <th>Type</th>
-                              <th>Product</th>
-                              <th>In</th>
-                              <th>Out</th>
-                              <th>Reference</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {history.map((movement) => {
-                              const isIn = movement.to_holder_id === electrician.id;
-                              return (
-                                <tr key={movement.id}>
-                                  <td>{formatDate(movement.movement_date)}</td>
-                                  <td>
-                                    <span className={`type-chip ${movementTone[movement.movement_type]}`}>
-                                      {movementLabels[movement.movement_type]}
-                                    </span>
-                                    <span>{conditionLabels[getMovementCondition(movement)]}</span>
-                                  </td>
-                                  <td>{productName(movement.product_id)}</td>
-                                  <td className="qty-in">{isIn ? `+${movement.quantity.toLocaleString()}` : ""}</td>
-                                  <td className="qty-out">{!isIn ? `-${movement.quantity.toLocaleString()}` : ""}</td>
-                                  <td>
-                                    <LinkifiedCompact
-                                      value={[movement.job_number, movement.reference, warehouseName(movement.from_holder_id)]
-                                        .filter(Boolean)
-                                        .join(" / ")}
+                    (() => {
+                      // One row per date / type / condition / direction,
+                      // with a column per product showing the net units.
+                      type HistoryGroup = {
+                        key: string;
+                        date: string;
+                        type: MovementType;
+                        condition: ProductCondition;
+                        isIn: boolean;
+                        ids: string[];
+                        items: Movement[];
+                        references: string[];
+                        byProduct: Map<string, number>;
+                      };
+                      const groups: HistoryGroup[] = [];
+                      const index = new Map<string, HistoryGroup>();
+                      history.forEach((movement) => {
+                        const isIn = movement.to_holder_id === electrician.id;
+                        const condition = getMovementCondition(movement);
+                        const reference = [movement.job_number, movement.reference].filter(Boolean).join(" / ");
+                        const key = [movement.movement_date, movement.movement_type, condition, isIn ? "in" : "out"].join("|");
+                        let group = index.get(key);
+                        if (!group) {
+                          group = {
+                            key,
+                            date: movement.movement_date,
+                            type: movement.movement_type,
+                            condition,
+                            isIn,
+                            ids: [],
+                            items: [],
+                            references: [],
+                            byProduct: new Map(),
+                          };
+                          index.set(key, group);
+                          groups.push(group);
+                        }
+                        if (reference && !group.references.includes(reference)) group.references.push(reference);
+                        group.ids.push(movement.id);
+                        group.items.push(movement);
+                        group.byProduct.set(
+                          movement.product_id,
+                          (group.byProduct.get(movement.product_id) ?? 0) + (isIn ? movement.quantity : -movement.quantity),
+                        );
+                      });
+
+                      const allIds = groups.flatMap((group) => group.ids);
+                      const selectedIds = allIds.filter((id) => historySelected.has(id));
+                      const stopSelecting = () => {
+                        setHistorySelecting(false);
+                        setHistorySelected(new Set());
+                      };
+                      // Tick or untick a whole row (every entry in it) or a single entry.
+                      const toggleIds = (ids: string[]) =>
+                        setHistorySelected((current) => {
+                          const next = new Set(current);
+                          const everySelected = ids.every((id) => next.has(id));
+                          ids.forEach((id) => (everySelected ? next.delete(id) : next.add(id)));
+                          return next;
+                        });
+                      const toggleExpanded = (key: string) =>
+                        setHistoryExpanded((current) => {
+                          const next = new Set(current);
+                          if (next.has(key)) next.delete(key);
+                          else next.add(key);
+                          return next;
+                        });
+                      const allSelected = allIds.length > 0 && allIds.every((id) => historySelected.has(id));
+
+                      // Club the day rows into week-ending-Sunday boxes, newest first.
+                      type HistoryWeek = { key: string; groups: HistoryGroup[]; ids: string[]; net: Map<string, number> };
+                      const weekMap = new Map<string, HistoryWeek>();
+                      groups.forEach((group) => {
+                        const key = weekEndingSunday(group.date);
+                        const week = weekMap.get(key) ?? { key, groups: [], ids: [], net: new Map<string, number>() };
+                        week.groups.push(group);
+                        week.ids.push(...group.ids);
+                        group.byProduct.forEach((value, productId) =>
+                          week.net.set(productId, (week.net.get(productId) ?? 0) + value),
+                        );
+                        weekMap.set(key, week);
+                      });
+                      const weeks = Array.from(weekMap.values()).sort((x, y) => y.key.localeCompare(x.key));
+
+                      return (
+                        <div className="mh-card">
+                          <div className="mh-head">
+                            <div className="mh-tools">
+                              {historySelecting ? (
+                                <>
+                                  <button
+                                    className="secondary-button sm"
+                                    type="button"
+                                    onClick={() =>
+                                      setHistorySelected(allSelected ? new Set() : new Set(allIds))
+                                    }
+                                  >
+                                    {allSelected ? "Clear all" : "Select all"}
+                                  </button>
+                                  <button className="secondary-button sm" type="button" onClick={stopSelecting}>
+                                    Cancel
+                                  </button>
+                                  <button
+                                    className="danger-button sm"
+                                    type="button"
+                                    disabled={!selectedIds.length || submitting}
+                                    onClick={async () => {
+                                      await onDeleteMovements(selectedIds);
+                                      stopSelecting();
+                                    }}
+                                  >
+                                    <Trash2 size={15} />
+                                    Delete selected ({selectedIds.length})
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    className="secondary-button sm"
+                                    type="button"
+                                    disabled={!groups.length}
+                                    onClick={() => setHistorySelecting(true)}
+                                  >
+                                    <Trash2 size={15} />
+                                    Delete
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                            <div>
+                              <h3>Stock Movement History</h3>
+                              <p>
+                                {electrician.name} · {history.length.toLocaleString()} movements
+                              </p>
+                            </div>
+                            {!historySelecting ? <span className="mh-chip mh-right">Newest first</span> : null}
+                          </div>
+
+                          <div className="mh-weeks">
+                          {weeks.map((week) => {
+                            const weekPicked = week.ids.filter((id) => historySelected.has(id)).length;
+                            const weekFully = weekPicked === week.ids.length;
+                            return (
+                              <div className="mh-week" key={week.key}>
+                                <div className="mh-week-head">
+                                  {historySelecting ? (
+                                    <input
+                                      type="checkbox"
+                                      checked={weekFully}
+                                      ref={(element) => {
+                                        if (element) element.indeterminate = weekPicked > 0 && !weekFully;
+                                      }}
+                                      onChange={() => toggleIds(week.ids)}
+                                      aria-label="Select the whole week"
                                     />
-                                    {movement.tracking ? " " : ""}
-                                    <TrackingLink tracking={movement.tracking} />
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                            {history.length === 0 ? (
-                              <tr>
-                                <td colSpan={6} className="muted">
-                                  No movements yet for this electrician.
-                                </td>
-                              </tr>
-                            ) : null}
-                          </tbody>
-                        </table>
-                      </div>
-                    </>
+                                  ) : null}
+                                  <strong>{formatWeekEnding(week.key)}</strong>
+                                  <span>
+                                    {week.ids.length} movement{week.ids.length === 1 ? "" : "s"}
+                                  </span>
+                                </div>
+                                <div className="responsive-table">
+                                  <table className="mh-table">
+                                    <thead>
+                                      <tr>
+                                        {historySelecting ? <th className="mh-check" /> : null}
+                                        <th>Date</th>
+                                        {activeProducts.map((product) => (
+                                          <th className="mh-num" key={product.id}>
+                                            {product.sku ?? product.name}
+                                          </th>
+                                        ))}
+                                      </tr>
+                                    </thead>
+                                    <tbody>
+                                {week.groups.map((group) => {
+                                  const pickedCount = group.ids.filter((id) => historySelected.has(id)).length;
+                                  const fully = pickedCount === group.ids.length;
+                                  const multi = group.ids.length > 1;
+                                  const expanded = historyExpanded.has(group.key);
+                                  return (
+                                    <Fragment key={group.key}>
+                                      <tr
+                                        className={pickedCount > 0 ? "mh-selected" : ""}
+                                        onClick={historySelecting ? () => toggleIds(group.ids) : undefined}
+                                      >
+                                        {historySelecting ? (
+                                          <td className="mh-check">
+                                            <input
+                                              type="checkbox"
+                                              checked={fully}
+                                              ref={(element) => {
+                                                if (element) element.indeterminate = pickedCount > 0 && !fully;
+                                              }}
+                                              onChange={() => toggleIds(group.ids)}
+                                              onClick={(event) => event.stopPropagation()}
+                                              aria-label="Select all entries in this row"
+                                            />
+                                          </td>
+                                        ) : null}
+                                        <td>
+                                          <strong>{formatDate(group.date)}</strong>
+                                          <span
+                                            className={`mh-type ${group.isIn ? "in" : "out"}`}
+                                            title={group.references.join(", ")}
+                                          >
+                                            {movementLabels[group.type]}
+                                            {group.condition === "faulty" ? " · Faulty" : ""}
+                                            {group.references.length > 0 ? (
+                                              <>
+                                                {" · "}
+                                                <LinkifiedCompact
+                                                  value={
+                                                    group.references.length <= 2
+                                                      ? group.references.join(", ")
+                                                      : `${group.references.slice(0, 2).join(", ")} +${group.references.length - 2} more`
+                                                  }
+                                                />
+                                              </>
+                                            ) : null}
+                                          </span>
+                                          {multi ? (
+                                            <button
+                                              type="button"
+                                              className="mh-expand"
+                                              onClick={(event) => {
+                                                event.stopPropagation();
+                                                toggleExpanded(group.key);
+                                              }}
+                                            >
+                                              {expanded ? "Hide" : "Show"} {group.ids.length} entries
+                                            </button>
+                                          ) : null}
+                                        </td>
+                                        {activeProducts.map((product) => {
+                                          const value = group.byProduct.get(product.id);
+                                          return (
+                                            <td
+                                              className={`mh-num ${value === undefined ? "none" : value > 0 ? "in" : "out"}`}
+                                              key={product.id}
+                                            >
+                                              {value === undefined ? "—" : `${value > 0 ? "+" : ""}${value.toLocaleString()}`}
+                                            </td>
+                                          );
+                                        })}
+                                      </tr>
+                                      {multi && expanded
+                                        ? group.items.map((movement) => {
+                                            const picked = historySelected.has(movement.id);
+                                            const reference = [movement.job_number, movement.reference].filter(Boolean).join(" / ");
+                                            return (
+                                              <tr
+                                                key={movement.id}
+                                                className={`mh-child${picked ? " mh-selected" : ""}`}
+                                                onClick={historySelecting ? () => toggleIds([movement.id]) : undefined}
+                                              >
+                                                {historySelecting ? (
+                                                  <td className="mh-check">
+                                                    <input
+                                                      type="checkbox"
+                                                      checked={picked}
+                                                      onChange={() => toggleIds([movement.id])}
+                                                      onClick={(event) => event.stopPropagation()}
+                                                      aria-label="Select this entry"
+                                                    />
+                                                  </td>
+                                                ) : null}
+                                                <td>
+                                                  <span className={`mh-type ${group.isIn ? "in" : "out"}`}>
+                                                    {reference ? <LinkifiedCompact value={reference} /> : movementLabels[group.type]}
+                                                  </span>
+                                                </td>
+                                                {activeProducts.map((product) => (
+                                                  <td
+                                                    className={`mh-num ${product.id === movement.product_id ? (group.isIn ? "in" : "out") : "none"}`}
+                                                    key={product.id}
+                                                  >
+                                                    {product.id === movement.product_id
+                                                      ? `${group.isIn ? "+" : "-"}${movement.quantity.toLocaleString()}`
+                                                      : "—"}
+                                                  </td>
+                                                ))}
+                                              </tr>
+                                            );
+                                          })
+                                        : null}
+                                    </Fragment>
+                                  );
+                                })}
+                                    </tbody>
+                                    <tfoot>
+                                      <tr>
+                                        {historySelecting ? <td className="mh-check" /> : null}
+                                        <td>Week net</td>
+                                        {activeProducts.map((product) => {
+                                          const value = week.net.get(product.id);
+                                          return (
+                                            <td
+                                              className={`mh-num ${value === undefined || value === 0 ? "none" : value > 0 ? "in" : "out"}`}
+                                              key={product.id}
+                                            >
+                                              {value === undefined ? "—" : `${value > 0 ? "+" : ""}${value.toLocaleString()}`}
+                                            </td>
+                                          );
+                                        })}
+                                      </tr>
+                                    </tfoot>
+                                  </table>
+                                </div>
+                              </div>
+                            );
+                          })}
+                          </div>
+                          {groups.length === 0 ? <p className="muted">No movements yet for this electrician.</p> : null}
+                          <p className="mh-legend">
+                            <span className="in">Blue = stock received</span>
+                            <span className="out">Red = stock used</span>
+                          </p>
+                        </div>
+                      );
+                    })()
                   ) : null}
                 </div>
               </section>

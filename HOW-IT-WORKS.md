@@ -76,6 +76,30 @@ The **Daily installs** tab reads those same movements. It shows, for the chosen 
 
 Installs entered before this change were weekly totals dated on the Sunday; they show up on that Sunday in the 14-day grid.
 
+## Moving faulty stock between warehouses
+
+Movements tab → **Move Stock**:
+
+| What happened | Use | Effect |
+|---|---|---|
+| Faulty (or good) stock goes from one warehouse to another | **Transfer between warehouses** → pick *Faulty stock* | Source warehouse drops, destination gains, same condition |
+| The receiving warehouse tested it and it's fine | **Tested OK (faulty → good)** | Same warehouse: faulty drops, good rises. Writes **two** rows |
+| Send the now-good stock on | Electricians → pick them → **Give stock** / **Request stock** | Normal warehouse → electrician |
+
+Delete both rows if you undo a *Tested OK*.
+
+### Faulty stock sent back to the supplier
+
+| What happened | Use | Effect |
+|---|---|---|
+| Faulty units posted back to the supplier | **Send faulty back to supplier** (put the RMA / tracking in Reference / Tracking) | Warehouse's faulty count drops. The Dashboard lists what the supplier still owes |
+| Replacements arrive | **Receive replacement from supplier** | Warehouse gains good stock. "Still owed" goes down |
+
+> The new types need the SQL in `supabase/schema.sql` run once in Supabase
+> (the `stock_movements_movement_type_check` constraint; it now also lists `supplier_return` and `supplier_replacement`), or saving will fail.
+
+---
+
 ## Fixing a mistake
 
 Open the movement in **Movements** and delete it. The balances recalculate
