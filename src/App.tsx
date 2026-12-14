@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Boxes,
+  CalendarDays,
   Check,
   CheckCircle2,
   ClipboardList,
@@ -313,17 +314,6 @@ function formatWeekEnding(value: string) {
   return `Week ending ${formatDateOnly(value, true)}`;
 }
 
-// Recent week-ending Sundays, newest first, for the installation picker.
-function recentWeekEndings(count: number) {
-  const weeks: string[] = [];
-  const date = dateOnlyDate(weekEndingSunday(today()));
-  for (let i = 0; i < count; i += 1) {
-    weeks.push(dateOnlyValue(date));
-    date.setUTCDate(date.getUTCDate() - 7);
-  }
-  return weeks;
-}
-
 function calculateBalances(movements: Movement[], condition: ProductCondition): BalanceRow[] {
   const balances = new Map<string, BalanceRow>();
 
@@ -426,11 +416,12 @@ function sortWarrantyJobs(jobs: WarrantyJob[]) {
   );
 }
 
-type Tab = "dashboard" | "movements" | "electricians" | "warranty" | "warehouseReport" | "setup";
+type Tab = "dashboard" | "daily" | "movements" | "electricians" | "warranty" | "warehouseReport" | "setup";
 type AdjustmentDirection = "set" | "in" | "out";
 
 const tabMeta: Record<Tab, { title: string; section: string }> = {
   dashboard: { title: "Inventory overview", section: "Control centre" },
+  daily: { title: "Daily installs", section: "Operations" },
   electricians: { title: "Field inventory", section: "Operations" },
   warranty: { title: "Warranty operations", section: "Customer service" },
   warehouseReport: { title: "Warehouse stock report", section: "Stock control" },
@@ -445,6 +436,8 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [localOnly, setLocalOnly] = useState(!supabaseConfigured);
   const [activeTab, setActiveTab] = useState<Tab>("dashboard");
+  const [lastSynced, setLastSynced] = useState<Date | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const [movementDate, setMovementDate] = useState(today());
@@ -504,7 +497,7 @@ export default function App() {
   const [giveDate, setGiveDate] = useState(today());
   const [giveReference, setGiveReference] = useState("");
   const [giveQty, setGiveQty] = useState<Record<string, string>>({});
-  const [installDate, setInstallDate] = useState(weekEndingSunday(today()));
+  const [installDate, setInstallDate] = useState(today());
   const [installReference, setInstallReference] = useState("");
   const [installQty, setInstallQty] = useState<Record<string, string>>({});
   const [pickupReleaseDate, setPickupReleaseDate] = useState(today());
@@ -774,6 +767,24 @@ export default function App() {
     void loadRemoteData();
   }, [localOnly]);
 
+  // Keep the Daily installs view live: re-pull every 30 seconds while it is
+  // open and the tab is visible, and again the moment the browser tab regains
+  // focus (e.g. after switching back from email).
+  useEffect(() => {
+    if (activeTab !== "daily" || loading) return;
+    const tick = () => {
+      if (document.visibilityState === "visible") void refreshQuietly();
+    };
+    tick();
+    const timer = window.setInterval(tick, 30000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, loading, localOnly]);
+
   // Load the logo once and keep it as a data URI so PDFs and the print preview
   // embed the image bytes directly. Downscale it to keep the PDF small (jsPDF
   // stores the full bitmap, so the 2400px source would make an 8 MB+ file).
@@ -869,11 +880,8 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loading, data.holders, data.movements]);
 
-  async function loadRemoteData() {
-    if (!supabase) return;
-    setLoading(true);
-    setError(null);
-
+  async function fetchRemoteData() {
+    if (!supabase) return { error: "Not connected", data: null as StockData | null };
     const [productsResult, holdersResult, movementsResult, warrantyJobsResult] = await Promise.all([
       supabase.from("products").select("*").order("name"),
       supabase.from("holders").select("*").order("holder_type").order("name"),
@@ -882,20 +890,50 @@ export default function App() {
     ]);
 
     const firstError = productsResult.error ?? holdersResult.error ?? movementsResult.error ?? warrantyJobsResult.error;
-    if (firstError) {
-      setError(`${firstError.message}. If this mentions warranty_jobs or product_condition, run the updated schema SQL in Supabase.`);
+    if (firstError) return { error: firstError.message, data: null as StockData | null };
+    return {
+      error: null as string | null,
+      data: normalizeData({
+        products: (productsResult.data ?? []) as Product[],
+        holders: (holdersResult.data ?? []) as Holder[],
+        movements: (movementsResult.data ?? []) as Movement[],
+        warrantyJobs: (warrantyJobsResult.data ?? []) as WarrantyJob[],
+      }),
+    };
+  }
+
+  async function loadRemoteData() {
+    if (!supabase) return;
+    setLoading(true);
+    setError(null);
+
+    const result = await fetchRemoteData();
+    if (result.error || !result.data) {
+      setError(`${result.error}. If this mentions warranty_jobs or product_condition, run the updated schema SQL in Supabase.`);
     } else {
-      setData(
-        normalizeData({
-          products: (productsResult.data ?? []) as Product[],
-          holders: (holdersResult.data ?? []) as Holder[],
-          movements: (movementsResult.data ?? []) as Movement[],
-          warrantyJobs: (warrantyJobsResult.data ?? []) as WarrantyJob[],
-        }),
-      );
+      setData(result.data);
+      setLastSynced(new Date());
     }
 
     setLoading(false);
+  }
+
+  // Pull the latest numbers without the loading flash. Used by the live
+  // refresh on the Daily installs view; it never shows an error banner, so a
+  // dropped connection just leaves the last good figures on screen.
+  async function refreshQuietly() {
+    if (!supabase || !usingRemote) {
+      setLastSynced(new Date());
+      return;
+    }
+    setRefreshing(true);
+    const result = await fetchRemoteData();
+    if (!result.error && result.data) {
+      const fresh = result.data;
+      setData((current) => (JSON.stringify(current) === JSON.stringify(fresh) ? current : fresh));
+      setLastSynced(new Date());
+    }
+    setRefreshing(false);
   }
 
   function updateLocal(next: StockData | ((current: StockData) => StockData)) {
@@ -2836,6 +2874,15 @@ export default function App() {
             Dashboard
           </button>
           <button
+            className={activeTab === "daily" ? "active" : ""}
+            type="button"
+            aria-current={activeTab === "daily" ? "page" : undefined}
+            onClick={() => setActiveTab("daily")}
+          >
+            <CalendarDays size={18} />
+            Daily installs
+          </button>
+          <button
             className={activeTab === "electricians" ? "active" : ""}
             type="button"
             aria-current={activeTab === "electricians" ? "page" : undefined}
@@ -2955,6 +3002,19 @@ export default function App() {
               pendingTotal={pendingTotal}
               onConfirmPickup={openPickupConfirm}
               onCancelPickup={cancelPendingPickup}
+            />
+          ) : null}
+
+          {activeTab === "daily" ? (
+            <DailyInstallsView
+              movements={data.movements}
+              electricians={technicians}
+              products={activeProducts}
+              balanceMap={goodBalanceMap}
+              live={usingRemote}
+              lastSynced={lastSynced}
+              refreshing={refreshing}
+              onRefresh={() => void refreshQuietly()}
             />
           ) : null}
 
@@ -3509,6 +3569,300 @@ type ProductTotalRow = {
   faultyTotal: number;
   total: number;
 };
+
+function shiftDate(value: string, days: number) {
+  const date = dateOnlyDate(value);
+  date.setUTCDate(date.getUTCDate() + days);
+  return dateOnlyValue(date);
+}
+
+// Day-by-day installs for every electrician, with their stock on hand now.
+function DailyInstallsView({
+  movements,
+  electricians,
+  products,
+  balanceMap,
+  live,
+  lastSynced,
+  refreshing,
+  onRefresh,
+}: {
+  movements: Movement[];
+  electricians: Holder[];
+  products: Product[];
+  balanceMap: Map<string, number>;
+  live: boolean;
+  lastSynced: Date | null;
+  refreshing: boolean;
+  onRefresh: () => void;
+}) {
+  const todayValue = today();
+  const [day, setDay] = useState(todayValue);
+
+  const installs = useMemo(() => movements.filter((m) => m.movement_type === "install" && m.from_holder_id), [movements]);
+
+  // holder -> date -> product -> qty
+  const byHolderDay = useMemo(() => {
+    const map = new Map<string, Map<string, Map<string, number>>>();
+    installs.forEach((m) => {
+      const holder = map.get(m.from_holder_id as string) ?? new Map<string, Map<string, number>>();
+      const products = holder.get(m.movement_date) ?? new Map<string, number>();
+      products.set(m.product_id, (products.get(m.product_id) ?? 0) + m.quantity);
+      holder.set(m.movement_date, products);
+      map.set(m.from_holder_id as string, holder);
+    });
+    return map;
+  }, [installs]);
+
+  const dayQty = (holderId: string, date: string, productId?: string) => {
+    const products = byHolderDay.get(holderId)?.get(date);
+    if (!products) return 0;
+    if (productId) return products.get(productId) ?? 0;
+    return Array.from(products.values()).reduce((sum, qty) => sum + qty, 0);
+  };
+
+  const onHandNow = (holderId: string) =>
+    products.reduce((sum, product) => sum + getBalance(balanceMap, holderId, product.id), 0);
+
+  // Everyone with stock or installs, busiest on the chosen day first.
+  const rows = electricians
+    .filter((holder) => onHandNow(holder.id) !== 0 || byHolderDay.has(holder.id))
+    .map((holder) => ({ holder, installed: dayQty(holder.id, day), onHand: onHandNow(holder.id) }))
+    .sort((a, b) => b.installed - a.installed || a.holder.name.localeCompare(b.holder.name));
+
+  const dayTotal = rows.reduce((sum, row) => sum + row.installed, 0);
+  const activeCount = rows.filter((row) => row.installed > 0).length;
+  const productTotal = (productId: string) =>
+    rows.reduce((sum, row) => sum + dayQty(row.holder.id, day, productId), 0);
+  const onHandTotal = rows.reduce((sum, row) => sum + row.onHand, 0);
+
+  const days = Array.from({ length: 14 }, (_, index) => shiftDate(todayValue, -index)).reverse();
+  const rangeTotal = (holderId: string) => days.reduce((sum, date) => sum + dayQty(holderId, date), 0);
+  const weekDays = days.slice(-7);
+  const weekTotal = rows.reduce((sum, row) => sum + weekDays.reduce((s, date) => s + dayQty(row.holder.id, date), 0), 0);
+  const monthPrefix = todayValue.slice(0, 7);
+  const monthTotal = installs
+    .filter((m) => m.movement_date.startsWith(monthPrefix))
+    .reduce((sum, m) => sum + m.quantity, 0);
+
+  const shortDay = (date: string) => {
+    const parsed = dateOnlyDate(date);
+    return {
+      weekday: parsed.toLocaleDateString("en-AU", { timeZone: "UTC", weekday: "short" }),
+      date: parsed.toLocaleDateString("en-AU", { timeZone: "UTC", day: "2-digit", month: "short" }),
+    };
+  };
+
+  const syncedLabel = lastSynced
+    ? lastSynced.toLocaleTimeString("en-AU", { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+    : "…";
+
+  return (
+    <section className="dashboard-stack daily-view">
+      <div className="daily-toolbar">
+        <div className="daily-picker">
+          <button className="ghost-button sm" type="button" aria-label="Previous day" onClick={() => setDay(shiftDate(day, -1))}>
+            <ArrowLeft size={16} />
+          </button>
+          <input
+            type="date"
+            value={day}
+            max={todayValue}
+            onChange={(event) => event.target.value && setDay(event.target.value)}
+            aria-label="Day"
+          />
+          <button
+            className="ghost-button sm"
+            type="button"
+            aria-label="Next day"
+            disabled={day >= todayValue}
+            onClick={() => setDay(shiftDate(day, 1))}
+          >
+            <ArrowRight size={16} />
+          </button>
+          {day !== todayValue ? (
+            <button className="secondary-button sm" type="button" onClick={() => setDay(todayValue)}>
+              Today
+            </button>
+          ) : null}
+        </div>
+        <div className="daily-live">
+          <span className={`live-dot ${live ? "on" : ""}`} aria-hidden="true" />
+          <span>
+            {live ? "Live" : "This device only"} · updated {syncedLabel}
+          </span>
+          <button className="ghost-button sm" type="button" onClick={onRefresh} disabled={refreshing}>
+            <RefreshCw size={15} className={refreshing ? "spin" : ""} />
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      <div className="metric-grid">
+        <div className="metric-card">
+          <CheckCircle2 size={22} />
+          <span className="metric-label">
+            Installed {day === todayValue ? "today" : formatDate(day)}
+            <small>
+              {activeCount} of {electricians.length} electricians
+            </small>
+          </span>
+          <strong>{dayTotal.toLocaleString()}</strong>
+        </div>
+        <div className="metric-card">
+          <CalendarDays size={22} />
+          <span className="metric-label">
+            Last 7 days
+            <small>Up to today</small>
+          </span>
+          <strong>{weekTotal.toLocaleString()}</strong>
+        </div>
+        <div className="metric-card">
+          <ListChecks size={22} />
+          <span className="metric-label">
+            This month
+            <small>All electricians</small>
+          </span>
+          <strong>{monthTotal.toLocaleString()}</strong>
+        </div>
+      </div>
+
+      <section className="panel">
+        <div className="panel-header">
+          <span className="head-ic">
+            <HardHat size={20} />
+          </span>
+          <div>
+            <h2>Installed on {formatDateOnly(day, true)}</h2>
+            <p>What each electrician installed that day, and what they still have on hand right now.</p>
+          </div>
+        </div>
+        <div className="table-wrap">
+          <table className="daily-table">
+            <thead>
+              <tr>
+                <th>Electrician</th>
+                {products.map((product) => (
+                  <th key={product.id}>{product.sku ?? product.name}</th>
+                ))}
+                <th>Installed</th>
+                <th>On hand now</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.length ? (
+                rows.map((row) => (
+                  <tr key={row.holder.id} className={row.installed ? "" : "idle"}>
+                    <td>
+                      <strong>{row.holder.name}</strong>
+                    </td>
+                    {products.map((product) => {
+                      const qty = dayQty(row.holder.id, day, product.id);
+                      return (
+                        <td key={product.id} className={qty ? "" : "zero"}>
+                          {qty || "–"}
+                        </td>
+                      );
+                    })}
+                    <td className="total-cell">{row.installed || "–"}</td>
+                    <td className="onhand-cell">{row.onHand.toLocaleString()}</td>
+                  </tr>
+                ))
+              ) : (
+                <tr>
+                  <td colSpan={products.length + 3} className="empty-cell">
+                    No electricians with stock yet.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+            {rows.length ? (
+              <tfoot>
+                <tr>
+                  <td>Total</td>
+                  {products.map((product) => (
+                    <td key={product.id}>{productTotal(product.id) || "–"}</td>
+                  ))}
+                  <td className="total-cell">{dayTotal}</td>
+                  <td className="onhand-cell">{onHandTotal.toLocaleString()}</td>
+                </tr>
+              </tfoot>
+            ) : null}
+          </table>
+        </div>
+      </section>
+
+      <section className="panel">
+        <div className="panel-header">
+          <span className="head-ic">
+            <CalendarDays size={20} />
+          </span>
+          <div>
+            <h2>Last 14 days</h2>
+            <p>Units installed per day. Weekly totals entered before daily entry sit on that week's Sunday.</p>
+          </div>
+        </div>
+        <div className="table-wrap">
+          <table className="daily-table days-table">
+            <thead>
+              <tr>
+                <th>Electrician</th>
+                {days.map((date) => {
+                  const label = shortDay(date);
+                  return (
+                    <th
+                      key={date}
+                      className={`${date === todayValue ? "is-today" : ""} ${date === day ? "is-picked" : ""}`}
+                    >
+                      <button type="button" className="day-head" onClick={() => setDay(date)}>
+                        <span>{label.weekday}</span>
+                        <small>{label.date}</small>
+                      </button>
+                    </th>
+                  );
+                })}
+                <th>14 days</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.holder.id}>
+                  <td>
+                    <strong>{row.holder.name}</strong>
+                  </td>
+                  {days.map((date) => {
+                    const qty = dayQty(row.holder.id, date);
+                    return (
+                      <td
+                        key={date}
+                        className={`${qty ? "has-installs" : "zero"} ${date === todayValue ? "is-today" : ""}`}
+                      >
+                        {qty || "·"}
+                      </td>
+                    );
+                  })}
+                  <td className="total-cell">{rangeTotal(row.holder.id) || "–"}</td>
+                </tr>
+              ))}
+            </tbody>
+            {rows.length ? (
+              <tfoot>
+                <tr>
+                  <td>Total</td>
+                  {days.map((date) => {
+                    const total = rows.reduce((sum, row) => sum + dayQty(row.holder.id, date), 0);
+                    return <td key={date}>{total || "·"}</td>;
+                  })}
+                  <td className="total-cell">{rows.reduce((sum, row) => sum + rangeTotal(row.holder.id), 0)}</td>
+                </tr>
+              </tfoot>
+            ) : null}
+          </table>
+        </div>
+      </section>
+    </section>
+  );
+}
 
 function DashboardView({
   activeHolders,
@@ -5508,17 +5862,6 @@ function ElectriciansView({
       .filter((movement) => movement.from_holder_id === holderId || movement.to_holder_id === holderId)
       .reduce((latest, movement) => (movement.movement_date > latest ? movement.movement_date : latest), "");
 
-  // Week-ending options: recent Sundays, plus any weeks that already have
-  // installs, plus whatever is currently selected.
-  const weekEndingOptions = (() => {
-    const weeks = new Set(recentWeekEndings(12));
-    history
-      .filter((movement) => movement.movement_type === "install")
-      .forEach((movement) => weeks.add(weekEndingSunday(movement.movement_date)));
-    if (installDate) weeks.add(installDate);
-    return Array.from(weeks).sort((a, b) => b.localeCompare(a));
-  })();
-
   // Stock received by this electrician, day by day (opening balance + issues).
   const givenRows = history
     .filter((movement) => movement.to_holder_id === electrician?.id && getMovementCondition(movement) === "good")
@@ -6065,14 +6408,14 @@ function ElectriciansView({
                       <p className="el-intro">Enter how many {electrician.name} installed. This removes them from their stock.</p>
                       <form className="stack-form" onSubmit={onRecordInstall}>
                         <label>
-                          Week ending (Sunday)
-                          <select value={installDate} onChange={(event) => setInstallDate(event.target.value)} required>
-                            {weekEndingOptions.map((week) => (
-                              <option value={week} key={week}>
-                                {formatWeekEnding(week)}
-                              </option>
-                            ))}
-                          </select>
+                          Install date
+                          <input
+                            type="date"
+                            value={installDate}
+                            max={today()}
+                            onChange={(event) => setInstallDate(event.target.value)}
+                            required
+                          />
                         </label>
                         <div className="qty-list">
                           {activeProducts.map((product) => (
