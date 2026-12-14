@@ -5083,3 +5083,38 @@ input[type="checkbox"] { min-height: 0; padding: 0; box-shadow: none; }
   font-weight: 400;
   color: var(--muted);
 }
+
+/* 14-day grid: scrolls both ways, header and name column stay put. */
+.days-scroll {
+  max-height: 420px;
+  overflow: auto;
+}
+
+.days-scroll .days-table {
+  min-width: 860px;
+}
+
+.days-scroll .days-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--card, #fff);
+}
+
+.days-scroll .days-table th:first-child,
+.days-scroll .days-table td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--card, #fff);
+}
+
+.days-scroll .days-table thead th:first-child {
+  z-index: 3;
+}
+
+.days-scroll .days-table tfoot td {
+  position: sticky;
+  bottom: 0;
+  background: var(--card, #fff);
+}

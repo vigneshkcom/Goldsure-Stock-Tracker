@@ -3813,14 +3813,21 @@ function DailyInstallsView({
     .map((holder) => ({ holder, installed: dayQty(holder.id, day), onHand: onHandNow(holder.id) }))
     .sort((a, b) => b.installed - a.installed || a.holder.name.localeCompare(b.holder.name));
 
-  const dayTotal = rows.reduce((sum, row) => sum + row.installed, 0);
-  const activeCount = rows.filter((row) => row.installed > 0).length;
+  // Only electricians who actually installed on the chosen day are listed.
+  const dayRows = rows.filter((row) => row.installed > 0);
+  const dayTotal = dayRows.reduce((sum, row) => sum + row.installed, 0);
+  const activeCount = dayRows.length;
   const productTotal = (productId: string) =>
-    rows.reduce((sum, row) => sum + dayQty(row.holder.id, day, productId), 0);
-  const onHandTotal = rows.reduce((sum, row) => sum + row.onHand, 0);
+    dayRows.reduce((sum, row) => sum + dayQty(row.holder.id, day, productId), 0);
+  const onHandTotal = dayRows.reduce((sum, row) => sum + row.onHand, 0);
 
   const days = Array.from({ length: 14 }, (_, index) => shiftDate(todayValue, -index)).reverse();
   const rangeTotal = (holderId: string) => days.reduce((sum, date) => sum + dayQty(holderId, date), 0);
+  // The 14-day grid likewise lists only electricians with installs in that window.
+  const rangeRows = rows
+    .map((row) => ({ ...row, range: rangeTotal(row.holder.id) }))
+    .filter((row) => row.range > 0)
+    .sort((a, b) => b.range - a.range || a.holder.name.localeCompare(b.holder.name));
   const weekDays = days.slice(-7);
   const weekTotal = rows.reduce((sum, row) => sum + weekDays.reduce((s, date) => s + dayQty(row.holder.id, date), 0), 0);
   const monthPrefix = todayValue.slice(0, 7);
@@ -3887,7 +3894,7 @@ function DailyInstallsView({
           <span className="metric-label">
             Installed {day === todayValue ? "today" : formatDate(day)}
             <small>
-              {activeCount} of {electricians.length} electricians
+              {activeCount} electrician{activeCount === 1 ? "" : "s"}
             </small>
           </span>
           <strong>{dayTotal.toLocaleString()}</strong>
@@ -3933,9 +3940,9 @@ function DailyInstallsView({
               </tr>
             </thead>
             <tbody>
-              {rows.length ? (
-                rows.map((row) => (
-                  <tr key={row.holder.id} className={row.installed ? "" : "idle"}>
+              {dayRows.length ? (
+                dayRows.map((row) => (
+                  <tr key={row.holder.id}>
                     <td>
                       <strong>{row.holder.name}</strong>
                     </td>
@@ -3954,12 +3961,12 @@ function DailyInstallsView({
               ) : (
                 <tr>
                   <td colSpan={products.length + 3} className="empty-cell">
-                    No electricians with stock yet.
+                    No installs recorded for this day.
                   </td>
                 </tr>
               )}
             </tbody>
-            {rows.length ? (
+            {dayRows.length ? (
               <tfoot>
                 <tr>
                   <td>Total</td>
@@ -3985,7 +3992,7 @@ function DailyInstallsView({
             <p>Units installed per day. Weekly totals entered before daily entry sit on that week's Sunday.</p>
           </div>
         </div>
-        <div className="table-wrap">
+        <div className="table-wrap days-scroll">
           <table className="daily-table days-table">
             <thead>
               <tr>
@@ -4008,7 +4015,14 @@ function DailyInstallsView({
               </tr>
             </thead>
             <tbody>
-              {rows.map((row) => (
+              {rangeRows.length ? null : (
+                <tr>
+                  <td colSpan={days.length + 2} className="empty-cell">
+                    No installs in the last 14 days.
+                  </td>
+                </tr>
+              )}
+              {rangeRows.map((row) => (
                 <tr key={row.holder.id}>
                   <td>
                     <strong>{row.holder.name}</strong>
@@ -4028,15 +4042,15 @@ function DailyInstallsView({
                 </tr>
               ))}
             </tbody>
-            {rows.length ? (
+            {rangeRows.length ? (
               <tfoot>
                 <tr>
                   <td>Total</td>
                   {days.map((date) => {
-                    const total = rows.reduce((sum, row) => sum + dayQty(row.holder.id, date), 0);
+                    const total = rangeRows.reduce((sum, row) => sum + dayQty(row.holder.id, date), 0);
                     return <td key={date}>{total || "·"}</td>;
                   })}
-                  <td className="total-cell">{rows.reduce((sum, row) => sum + rangeTotal(row.holder.id), 0)}</td>
+                  <td className="total-cell">{rangeRows.reduce((sum, row) => sum + row.range, 0)}</td>
                 </tr>
               </tfoot>
             ) : null}
