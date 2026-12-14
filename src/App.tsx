@@ -334,6 +334,17 @@ function formatWeekEnding(value: string) {
   return `Week ending ${formatDateOnly(value, true)}`;
 }
 
+// Recent week-ending Sundays, newest first, for the whole-week install entry.
+function recentWeekEndings(count: number) {
+  const weeks: string[] = [];
+  const date = dateOnlyDate(weekEndingSunday(today()));
+  for (let i = 0; i < count; i += 1) {
+    weeks.push(dateOnlyValue(date));
+    date.setUTCDate(date.getUTCDate() - 7);
+  }
+  return weeks;
+}
+
 function calculateBalances(movements: Movement[], condition: ProductCondition): BalanceRow[] {
   const balances = new Map<string, BalanceRow>();
 
@@ -6262,6 +6273,7 @@ function ElectriciansView({
     "overview" | "give" | "install" | "installed" | "request" | "transfer" | "loss" | "history"
   >("overview");
   const [installWeek, setInstallWeek] = useState<string>("all");
+  const [installMode, setInstallMode] = useState<"day" | "week">("day");
   // The product swap form: which product gives up units, which receives them.
   const [swapOpen, setSwapOpen] = useState(false);
   const [swapFromId, setSwapFromId] = useState("");
@@ -6355,6 +6367,21 @@ function ElectriciansView({
     data.movements
       .filter((movement) => movement.from_holder_id === holderId || movement.to_holder_id === holderId)
       .reduce((latest, movement) => (movement.movement_date > latest ? movement.movement_date : latest), "");
+
+  // Whole-week entry: recent Sundays, any week that already has installs, and the current pick.
+  const weekEndingOptions = (() => {
+    const weeks = new Set(recentWeekEndings(12));
+    history
+      .filter((movement) => movement.movement_type === "install")
+      .forEach((movement) => weeks.add(weekEndingSunday(movement.movement_date)));
+    weeks.add(weekEndingSunday(installDate));
+    return Array.from(weeks).sort((a, b) => b.localeCompare(a));
+  })();
+
+  function chooseInstallMode(mode: "day" | "week") {
+    setInstallMode(mode);
+    setInstallDate(mode === "week" ? weekEndingSunday(installDate) : today());
+  }
 
   // Stock received by this electrician, day by day (opening balance + issues).
   const givenRows = history
@@ -6915,16 +6942,46 @@ function ElectriciansView({
                     <>
                       <p className="el-intro">Enter how many {electrician.name} installed. This removes them from their stock.</p>
                       <form className="stack-form" onSubmit={onRecordInstall}>
-                        <label>
-                          Install date
-                          <input
-                            type="date"
-                            value={installDate}
-                            max={today()}
-                            onChange={(event) => setInstallDate(event.target.value)}
-                            required
-                          />
-                        </label>
+                        <div className="mode-toggle" role="group" aria-label="Install entry">
+                          <button
+                            type="button"
+                            className={installMode === "day" ? "active" : ""}
+                            onClick={() => chooseInstallMode("day")}
+                          >
+                            Single day
+                          </button>
+                          <button
+                            type="button"
+                            className={installMode === "week" ? "active" : ""}
+                            onClick={() => chooseInstallMode("week")}
+                          >
+                            Whole week
+                          </button>
+                        </div>
+                        {installMode === "day" ? (
+                          <label>
+                            Install date
+                            <input
+                              type="date"
+                              value={installDate}
+                              max={today()}
+                              onChange={(event) => setInstallDate(event.target.value)}
+                              required
+                            />
+                          </label>
+                        ) : (
+                          <label>
+                            Week ending (Sunday)
+                            <select value={installDate} onChange={(event) => setInstallDate(event.target.value)} required>
+                              {weekEndingOptions.map((week) => (
+                                <option value={week} key={week}>
+                                  {formatWeekEnding(week)}
+                                </option>
+                              ))}
+                            </select>
+                            <small className="field-hint">One total for the whole week, recorded against that Sunday.</small>
+                          </label>
+                        )}
                         <div className="qty-list">
                           {activeProducts.map((product) => (
                             <div className="qty-row" key={product.id}>

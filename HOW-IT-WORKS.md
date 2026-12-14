@@ -70,7 +70,7 @@ be squinting at in six months.
 
 ## Seeing daily installs
 
-Record installs one day at a time: **Electricians → pick the electrician → Install**, set the **Install date** (defaults to today) and enter the quantities. Each save is a normal `install` movement dated that day, so the weekly report still groups them into "week ending" columns.
+Record installs from **Electricians → pick the electrician → Install**. Choose **Single day** (Install date, defaults to today) or **Whole week** (one total recorded against that week's Sunday), then enter the quantities. Each save is a normal `install` movement dated that day, so the weekly report still groups them into "week ending" columns.
 
 The **Daily installs** tab reads those same movements. It shows, for the chosen day, each electrician's installs by product plus what they still have on hand, a last-14-days grid, and today / 7-day / month totals. While it is open it re-pulls from the cloud every 30 seconds (and when you switch back to the browser tab); the Refresh button does it on demand. It is only as current as what has been entered, so the numbers move when an install is recorded, not when the electrician physically fits the alarm.
 
